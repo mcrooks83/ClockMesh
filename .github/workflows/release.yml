@@ -6,6 +6,16 @@ on:
       - "v*"
 
   workflow_dispatch:
+    inputs:
+      release_version:
+        description: "Package version, e.g. 0.2.0"
+        required: true
+        type: string
+
+      source_run_id:
+        description: "Successful TestPyPI workflow run ID"
+        required: true
+        type: string
 
 permissions:
   contents: read
@@ -64,6 +74,7 @@ jobs:
           name: clock-mesh-distributions
           path: dist/
           if-no-files-found: error
+          retention-days: 90
 
   publish-testpypi:
     name: Publish to TestPyPI
@@ -89,9 +100,90 @@ jobs:
         with:
           repository-url: https://test.pypi.org/legacy/
 
-  publish-pypi:
-    name: Publish verified v0.1.0 to PyPI
+  verify-release:
+    name: Verify source release
     if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    permissions:
+      contents: read
+      actions: read
+
+    steps:
+      - name: Verify source workflow run
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RELEASE_VERSION: ${{ inputs.release_version }}
+          SOURCE_RUN_ID: ${{ inputs.source_run_id }}
+        run: |
+          python - <<'PY'
+          import json
+          import os
+          import re
+          import subprocess
+
+          version = os.environ["RELEASE_VERSION"]
+          run_id = os.environ["SOURCE_RUN_ID"]
+          repository = os.environ["GITHUB_REPOSITORY"]
+
+          assert re.fullmatch(r"\d+\.\d+\.\d+", version), (
+              "Expected a version in X.Y.Z format"
+          )
+
+          assert run_id.isdigit(), "Invalid workflow run ID"
+
+          def api(path):
+              return json.loads(
+                  subprocess.check_output(
+                      ["gh", "api", path],
+                      text=True,
+                  )
+              )
+
+          run = api(
+              f"repos/{repository}/actions/runs/{run_id}"
+          )
+
+          assert run["status"] == "completed"
+          assert run["conclusion"] == "success"
+          assert run["event"] == "push"
+          assert run["head_branch"] == f"v{version}"
+          assert run["path"] == ".github/workflows/release.yml"
+          assert run["head_repository"]["full_name"] == repository
+
+          jobs = api(
+              f"repos/{repository}/actions/runs/{run_id}/jobs"
+          )["jobs"]
+
+          assert any(
+              job["name"] == "Publish to TestPyPI"
+              and job["conclusion"] == "success"
+              for job in jobs
+          ), "No successful TestPyPI publication found"
+
+          artifacts = api(
+              f"repos/{repository}/actions/runs/{run_id}/artifacts"
+          )["artifacts"]
+
+          matching = [
+              artifact for artifact in artifacts
+              if artifact["name"] == "clock-mesh-distributions"
+              and not artifact["expired"]
+          ]
+
+          assert len(matching) == 1, (
+              "Expected one available release artifact"
+          )
+
+          print(f"Verified release: {version}")
+          print(f"Source workflow: {run_id}")
+          print(f"Source commit: {run['head_sha']}")
+          print(f"Artifact ID: {matching[0]['id']}")
+          PY
+
+  publish-pypi:
+    name: Publish verified release to PyPI
+    needs: verify-release
     runs-on: ubuntu-latest
 
     environment:
@@ -108,15 +200,18 @@ jobs:
         uses: actions/download-artifact@v6
         with:
           name: clock-mesh-distributions
-          run-id: 48005741375
+          run-id: ${{ inputs.source_run_id }}
           github-token: ${{ github.token }}
           path: dist/
 
       - name: Verify expected distribution files
+        env:
+          RELEASE_VERSION: ${{ inputs.release_version }}
         run: |
-          test -f dist/clock_mesh-0.1.0-py3-none-any.whl
-          test -f dist/clock_mesh-0.1.0.tar.gz
+          test -f "dist/clock_mesh-${RELEASE_VERSION}-py3-none-any.whl"
+          test -f "dist/clock_mesh-${RELEASE_VERSION}.tar.gz"
           test "$(find dist -type f | wc -l)" -eq 2
+
           ls -lh dist/
           sha256sum dist/*
 
