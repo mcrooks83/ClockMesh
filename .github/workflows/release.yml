@@ -5,12 +5,15 @@ on:
     tags:
       - "v*"
 
+  workflow_dispatch:
+
 permissions:
   contents: read
 
 jobs:
   build:
     name: Test and build distributions
+    if: github.event_name == 'push'
     runs-on: ubuntu-latest
 
     steps:
@@ -85,3 +88,37 @@ jobs:
         uses: pypa/gh-action-pypi-publish@release/v1
         with:
           repository-url: https://test.pypi.org/legacy/
+
+  publish-pypi:
+    name: Publish verified v0.1.0 to PyPI
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+
+    environment:
+      name: pypi
+      url: https://pypi.org/project/clock-mesh/
+
+    permissions:
+      contents: read
+      actions: read
+      id-token: write
+
+    steps:
+      - name: Download verified release distributions
+        uses: actions/download-artifact@v6
+        with:
+          name: clock-mesh-distributions
+          run-id: 48005741375
+          github-token: ${{ github.token }}
+          path: dist/
+
+      - name: Verify expected distribution files
+        run: |
+          test -f dist/clock_mesh-0.1.0-py3-none-any.whl
+          test -f dist/clock_mesh-0.1.0.tar.gz
+          test "$(find dist -type f | wc -l)" -eq 2
+          ls -lh dist/
+          sha256sum dist/*
+
+      - name: Publish to PyPI
+        uses: pypa/gh-action-pypi-publish@release/v1
